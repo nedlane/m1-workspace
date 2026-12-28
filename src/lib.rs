@@ -106,33 +106,30 @@ pub fn find_config_file(start: &Path) -> Option<PathBuf> {
 /// `parameters.m1cfg`; a directory may also hold `backup.m1cfg`, an export, etc.
 const CANONICAL_CONFIG: &str = "parameters.m1cfg";
 
-/// Choose the `.m1cfg` in `dir` that becomes the project's parameter model.
-/// Deterministic regardless of `readdir` order: prefer the canonical
-/// `parameters.m1cfg`, otherwise the lexicographically-first match. (Previously
-/// the raw `readdir`-order first match, so a directory with several `.m1cfg`
-/// files silently picked an arbitrary one — machine-dependently corrupting
-/// T030/hover/completion, since the chosen file *is* the parameter-type model.)
+/// Prefer the exact `parameters.m1cfg` spelling, then a case variant,
+/// then the first remaining calibration in lexical order. Ignore symlinks.
 fn pick_config(dir: &Path) -> Option<PathBuf> {
-    let mut matches: Vec<PathBuf> = read_dir_normalized(dir)
+    read_dir_normalized(dir)
         .ok()?
         .flatten()
-        .filter_map(|e| {
-            // Skip symlinks without following them (m1-workspace#7) — a crafted
-            // in-tree `parameters.m1cfg` -> host-file symlink must not divert
-            // config discovery out of the project tree.
-            if !e.file_type().ok()?.is_file() {
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.extension()?.eq_ignore_ascii_case(CONFIG_EXT)
+                || !entry.file_type().ok()?.is_file()
+            {
                 return None;
             }
-            let p = e.path();
-            (p.extension().and_then(|x| x.to_str()) == Some(CONFIG_EXT)).then_some(p)
+            let name = entry.file_name();
+            // Exact spelling first, then other casings of the canonical
+            // name, then all remaining files. Paths break ties.
+            Some((
+                name != CANONICAL_CONFIG,
+                !name.eq_ignore_ascii_case(CANONICAL_CONFIG),
+                path,
+            ))
         })
-        .collect();
-    matches.sort();
-    matches
-        .iter()
-        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(CANONICAL_CONFIG))
-        .cloned()
-        .or_else(|| matches.into_iter().next())
+        .min()
+        .map(|(_, _, path)| path)
 }
 
 /// All `*.m1dbc` files under `root`, searched recursively (CAN databases
@@ -361,6 +358,15 @@ mod tests {
         fs::write(dir.join("zzz.m1cfg"), "<x/>").unwrap();
         let got = find_config_file(dir).unwrap();
         assert_eq!(got.file_name().unwrap(), "parameters.m1cfg");
+    }
+
+    #[test]
+    fn find_config_file_prefers_mixed_case_parameters_over_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("backup.m1cfg"), "<x/>").unwrap();
+        fs::write(dir.join("PARAMETERS.M1CFG"), "<x/>").unwrap();
+        assert_eq!(find_config_file(dir), Some(dir.join("PARAMETERS.M1CFG")));
     }
 
     #[test]
