@@ -21,6 +21,8 @@ pub use config::{
 };
 
 pub mod diff;
+mod discovery;
+pub use discovery::{ProjectFiles, discover_project_files};
 mod io;
 pub use io::atomic_write;
 
@@ -45,7 +47,8 @@ pub const DBC_EXT: &str = "m1dbc";
 pub const ROOT_PREFIX: &str = "Root.";
 
 /// Walk up from `start` (inclusive) through ancestor directories, returning the
-/// first directory that contains a file named `file_name`.
+/// first matching file as an absolute path. Relative starts are resolved against
+/// the current directory before walking its filesystem ancestors.
 ///
 /// Symlinks are skipped: `symlink_metadata` is used so that a symlink whose
 /// name matches `file_name` is never treated as a real project/config file,
@@ -53,15 +56,14 @@ pub const ROOT_PREFIX: &str = "Root.";
 /// prevents symlinks from diverting tree-walk discovery out of the project
 /// (m1-workspace#7).
 pub fn find_upward(start: &Path, file_name: &str) -> Option<PathBuf> {
-    let mut dir = Some(start);
-    while let Some(d) = dir {
+    let start = discovery::absolute_dir(start).ok()?;
+    for d in start.ancestors() {
         let cand = d.join(file_name);
         if let Ok(meta) = cand.symlink_metadata()
             && meta.file_type().is_file()
         {
             return Some(cand);
         }
-        dir = d.parent();
     }
     None
 }
@@ -74,14 +76,21 @@ pub fn find_project_file(start: &Path) -> Option<PathBuf> {
 /// Locate the nearest `*.m1cfg`, searching `start` and its ancestor directories
 /// (nearest wins). Real projects keep `parameters.m1cfg` at the repository root
 /// while the `.m1prj` sits in a nested subdirectory, so a single-directory search
-/// is not enough.
+/// is not enough. A nested project never inherits another project's
+/// calibration. Searching stops before the next enclosing project marker.
 pub fn find_config_file(start: &Path) -> Option<PathBuf> {
-    let mut dir = Some(start);
-    while let Some(d) = dir {
+    let start = discovery::absolute_dir(start).ok()?;
+    let mut in_project = false;
+    for d in start.ancestors() {
+        if discovery::has_project(d).ok()? {
+            if in_project {
+                break;
+            }
+            in_project = true;
+        }
         if let Some(found) = pick_config(d) {
             return Some(found);
         }
-        dir = d.parent();
     }
     None
 }
