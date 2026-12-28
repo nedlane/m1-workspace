@@ -111,3 +111,25 @@ fn ignores_symlinked_subtrees_files_and_markers() {
     assert_eq!(files.scripts, [dir.join("Keep.m1scr")]);
     assert!(files.dbcs.is_empty());
 }
+
+#[test]
+fn project_markers_and_extensions_match_across_filesystems() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let inner = root.join("child");
+    let git = root.join(".GIT");
+    fs::create_dir_all(&inner).unwrap();
+    fs::create_dir_all(&git).unwrap();
+    fs::write(root.join(PROJECT_FILE), "").unwrap();
+    fs::write(root.join("parameters.m1cfg"), "").unwrap();
+    fs::write(inner.join("PROJECT.M1PRJ"), "").unwrap();
+    for dir in [root, &inner, &git] {
+        fs::write(dir.join("Update.M1SCR"), "").unwrap();
+        fs::write(dir.join("Bus.M1Dbc"), "").unwrap();
+    }
+    let files = discover_project_files(root).unwrap();
+    assert_eq!(files.scripts, [root.join("Update.M1SCR")]);
+    assert_eq!(files.dbcs, [root.join("Bus.M1Dbc")]);
+    assert_eq!(find_project_file(&inner), Some(inner.join("PROJECT.M1PRJ")));
+    assert_eq!(find_config_file(&inner), None);
+}

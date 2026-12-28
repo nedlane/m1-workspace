@@ -68,9 +68,16 @@ pub fn find_upward(start: &Path, file_name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Locate `Project.m1prj` at `start` or any ancestor directory.
+/// Locate `Project.m1prj` at `start` or any ancestor directory. Match ASCII
+/// case-insensitively, preferring the exact spelling in the nearest directory.
 pub fn find_project_file(start: &Path) -> Option<PathBuf> {
-    find_upward(start, PROJECT_FILE)
+    let start = discovery::absolute_dir(start).ok()?;
+    for dir in start.ancestors() {
+        if let Some(marker) = discovery::project_marker(dir).ok()? {
+            return Some(marker);
+        }
+    }
+    None
 }
 
 /// Locate the nearest `*.m1cfg`, searching `start` and its ancestor directories
@@ -82,7 +89,7 @@ pub fn find_config_file(start: &Path) -> Option<PathBuf> {
     let start = discovery::absolute_dir(start).ok()?;
     let mut in_project = false;
     for d in start.ancestors() {
-        if discovery::has_project(d).ok()? {
+        if discovery::project_marker(d).ok()?.is_some() {
             if in_project {
                 break;
             }

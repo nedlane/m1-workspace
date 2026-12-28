@@ -18,13 +18,29 @@ pub(crate) fn absolute_dir(start: &Path) -> io::Result<PathBuf> {
     }
 }
 
-pub(crate) fn has_project(dir: &Path) -> io::Result<bool> {
-    let marker = dir.join(PROJECT_FILE);
-    match marker.symlink_metadata() {
-        Ok(meta) => Ok(meta.is_file()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(at_path(&marker, err)),
+/// Prefer the canonical spelling, otherwise keep the lexically first
+/// case variant on filesystems which allow more than one.
+pub(crate) fn project_marker(dir: &Path) -> io::Result<Option<PathBuf>> {
+    let mut marker = None;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(at_path(dir, err)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| at_path(dir, e))?;
+        let name = entry.file_name();
+        if name.eq_ignore_ascii_case(PROJECT_FILE) && entry.file_type()?.is_file() {
+            let path = entry.path();
+            if name == PROJECT_FILE {
+                return Ok(Some(path));
+            }
+            if marker.as_ref().is_none_or(|best| &path < best) {
+                marker = Some(path);
+            }
+        }
     }
+    Ok(marker)
 }
 
 fn at_path(path: &Path, error: io::Error) -> io::Error {
@@ -44,7 +60,8 @@ pub struct ProjectFiles {
 ///
 /// Pass the directory containing the selected project file. The file itself
 /// may have a custom name. A descendant containing a regular `Project.m1prj`
-/// owns its subtree. Descendant symlinks are ignored. The paths retain the
+/// owns its subtree. Project markers and file extensions are matched without
+/// regard to ASCII case. Descendant symlinks and `.git` are ignored. Paths retain the
 /// caller's root, with an empty root treated as the current directory.
 ///
 /// Unlike [`crate::find_scripts`] and [`crate::find_dbc_files`], a directory
@@ -58,19 +75,28 @@ pub fn discover_project_files(root: &Path) -> io::Result<ProjectFiles> {
     let mut files = ProjectFiles::default();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir).map_err(|e| at_path(&dir, e))? {
-            let entry = entry.map_err(|e| at_path(&dir, e))?;
+        // Check the entire directory for a marker before accepting any file.
+        let entries = std::fs::read_dir(&dir)
+            .and_then(|entries| entries.collect::<io::Result<Vec<_>>>())
+            .map_err(|e| at_path(&dir, e))?;
+        if dir != root && nested_project(&entries)? {
+            continue;
+        }
+        for entry in entries {
+            if entry.file_name().eq_ignore_ascii_case(".git") {
+                continue;
+            }
             let path = entry.path();
             let kind = entry.file_type().map_err(|e| at_path(&path, e))?;
             if kind.is_dir() {
-                if !has_project(&path)? {
-                    pending.push(path);
-                }
-            } else if kind.is_file() {
-                match path.extension().and_then(|x| x.to_str()) {
-                    Some(SCRIPT_EXT) => files.scripts.push(path),
-                    Some(DBC_EXT) => files.dbcs.push(path),
-                    _ => {}
+                pending.push(path);
+            } else if kind.is_file()
+                && let Some(ext) = path.extension()
+            {
+                if ext.eq_ignore_ascii_case(SCRIPT_EXT) {
+                    files.scripts.push(path);
+                } else if ext.eq_ignore_ascii_case(DBC_EXT) {
+                    files.dbcs.push(path);
                 }
             }
         }
@@ -78,4 +104,18 @@ pub fn discover_project_files(root: &Path) -> io::Result<ProjectFiles> {
     files.scripts.sort();
     files.dbcs.sort();
     Ok(files)
+}
+
+fn nested_project(entries: &[std::fs::DirEntry]) -> io::Result<bool> {
+    for entry in entries {
+        if entry.file_name().eq_ignore_ascii_case(PROJECT_FILE)
+            && entry
+                .file_type()
+                .map_err(|e| at_path(&entry.path(), e))?
+                .is_file()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
