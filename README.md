@@ -48,6 +48,18 @@ if let Some(prj) = m1_workspace::find_project_file(Path::new("UQR-EV/01.00")) {
 }
 ```
 
+When analysing one project, pass its directory to `discover_project_files`.
+It returns sorted `scripts` and `dbcs`, skips nested projects, `.git` and
+descendant symlinks, and reports directory errors. Project markers and
+extensions match regardless of ASCII case and retain their spelling.
+Use `find_scripts` and `find_dbc_files`
+for best-effort searches across multiple projects.
+
+`find_project_file` and `find_config_file` resolve relative starts against the
+working directory. A calibration may live above its revision directory.
+Discovery stops before a second enclosing `Project.m1prj` so a nested
+project cannot borrow its parent's calibration.
+
 API documentation is in the rustdoc (`cargo doc --open`).
 
 ## Development

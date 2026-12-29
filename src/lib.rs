@@ -21,6 +21,8 @@ pub use config::{
 };
 
 pub mod diff;
+mod discovery;
+pub use discovery::{ProjectFiles, discover_project_files};
 mod io;
 pub use io::atomic_write;
 
@@ -45,7 +47,8 @@ pub const DBC_EXT: &str = "m1dbc";
 pub const ROOT_PREFIX: &str = "Root.";
 
 /// Walk up from `start` (inclusive) through ancestor directories, returning the
-/// first directory that contains a file named `file_name`.
+/// first matching file as an absolute path. Relative starts are resolved against
+/// the current directory before walking its filesystem ancestors.
 ///
 /// Symlinks are skipped: `symlink_metadata` is used so that a symlink whose
 /// name matches `file_name` is never treated as a real project/config file,
@@ -53,35 +56,48 @@ pub const ROOT_PREFIX: &str = "Root.";
 /// prevents symlinks from diverting tree-walk discovery out of the project
 /// (m1-workspace#7).
 pub fn find_upward(start: &Path, file_name: &str) -> Option<PathBuf> {
-    let mut dir = Some(start);
-    while let Some(d) = dir {
+    let start = discovery::absolute_dir(start).ok()?;
+    for d in start.ancestors() {
         let cand = d.join(file_name);
         if let Ok(meta) = cand.symlink_metadata()
             && meta.file_type().is_file()
         {
             return Some(cand);
         }
-        dir = d.parent();
     }
     None
 }
 
-/// Locate `Project.m1prj` at `start` or any ancestor directory.
+/// Locate `Project.m1prj` at `start` or any ancestor directory. Match ASCII
+/// case-insensitively, preferring the exact spelling in the nearest directory.
 pub fn find_project_file(start: &Path) -> Option<PathBuf> {
-    find_upward(start, PROJECT_FILE)
+    let start = discovery::absolute_dir(start).ok()?;
+    for dir in start.ancestors() {
+        if let Some(marker) = discovery::project_marker(dir).ok()? {
+            return Some(marker);
+        }
+    }
+    None
 }
 
 /// Locate the nearest `*.m1cfg`, searching `start` and its ancestor directories
 /// (nearest wins). Real projects keep `parameters.m1cfg` at the repository root
 /// while the `.m1prj` sits in a nested subdirectory, so a single-directory search
-/// is not enough.
+/// is not enough. A nested project never inherits another project's
+/// calibration. Searching stops before the next enclosing project marker.
 pub fn find_config_file(start: &Path) -> Option<PathBuf> {
-    let mut dir = Some(start);
-    while let Some(d) = dir {
+    let start = discovery::absolute_dir(start).ok()?;
+    let mut in_project = false;
+    for d in start.ancestors() {
+        if discovery::project_marker(d).ok()?.is_some() {
+            if in_project {
+                break;
+            }
+            in_project = true;
+        }
         if let Some(found) = pick_config(d) {
             return Some(found);
         }
-        dir = d.parent();
     }
     None
 }
@@ -90,33 +106,30 @@ pub fn find_config_file(start: &Path) -> Option<PathBuf> {
 /// `parameters.m1cfg`; a directory may also hold `backup.m1cfg`, an export, etc.
 const CANONICAL_CONFIG: &str = "parameters.m1cfg";
 
-/// Choose the `.m1cfg` in `dir` that becomes the project's parameter model.
-/// Deterministic regardless of `readdir` order: prefer the canonical
-/// `parameters.m1cfg`, otherwise the lexicographically-first match. (Previously
-/// the raw `readdir`-order first match, so a directory with several `.m1cfg`
-/// files silently picked an arbitrary one — machine-dependently corrupting
-/// T030/hover/completion, since the chosen file *is* the parameter-type model.)
+/// Prefer the exact `parameters.m1cfg` spelling, then a case variant,
+/// then the first remaining calibration in lexical order. Ignore symlinks.
 fn pick_config(dir: &Path) -> Option<PathBuf> {
-    let mut matches: Vec<PathBuf> = read_dir_normalized(dir)
+    read_dir_normalized(dir)
         .ok()?
         .flatten()
-        .filter_map(|e| {
-            // Skip symlinks without following them (m1-workspace#7) — a crafted
-            // in-tree `parameters.m1cfg` -> host-file symlink must not divert
-            // config discovery out of the project tree.
-            if !e.file_type().ok()?.is_file() {
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.extension()?.eq_ignore_ascii_case(CONFIG_EXT)
+                || !entry.file_type().ok()?.is_file()
+            {
                 return None;
             }
-            let p = e.path();
-            (p.extension().and_then(|x| x.to_str()) == Some(CONFIG_EXT)).then_some(p)
+            let name = entry.file_name();
+            // Exact spelling first, then other casings of the canonical
+            // name, then all remaining files. Paths break ties.
+            Some((
+                name != CANONICAL_CONFIG,
+                !name.eq_ignore_ascii_case(CANONICAL_CONFIG),
+                path,
+            ))
         })
-        .collect();
-    matches.sort();
-    matches
-        .iter()
-        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(CANONICAL_CONFIG))
-        .cloned()
-        .or_else(|| matches.into_iter().next())
+        .min()
+        .map(|(_, _, path)| path)
 }
 
 /// All `*.m1dbc` files under `root`, searched recursively (CAN databases
@@ -345,6 +358,15 @@ mod tests {
         fs::write(dir.join("zzz.m1cfg"), "<x/>").unwrap();
         let got = find_config_file(dir).unwrap();
         assert_eq!(got.file_name().unwrap(), "parameters.m1cfg");
+    }
+
+    #[test]
+    fn find_config_file_prefers_mixed_case_parameters_over_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("backup.m1cfg"), "<x/>").unwrap();
+        fs::write(dir.join("PARAMETERS.M1CFG"), "<x/>").unwrap();
+        assert_eq!(find_config_file(dir), Some(dir.join("PARAMETERS.M1CFG")));
     }
 
     #[test]
